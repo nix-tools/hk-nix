@@ -72,6 +72,13 @@
       good = mkResult (mkSettings "*.bad");
       # A different config, so runtimeHk differs and the marker must re-trigger.
       other = mkResult (mkSettings "*.alsobad");
+      # Steps only at the top level, from which hk derives a `pre-commit` hook.
+      topLevelSteps = mkResult { steps.reject_bad = failStep; };
+      postCheckout = mkResult (
+        lib.recursiveUpdate (mkSettings "*.bad") {
+          hooks."post-checkout".steps.noop.check = "${pkgs.coreutils}/bin/true";
+        }
+      );
 
       # An hk-native builtin, whose command shells out to `hk util`. Steps like this are
       # the only ones that need hk on the step PATH, so nothing else here would notice
@@ -216,24 +223,27 @@
           }
         ];
 
-        # The shell hook installs config-based hooks, and pins the binary so the hook
-        # does not depend on the dev shell being active.
+        # The shell hook installs a config-based hook for every event, and pins the binary
+        # in the marker so the hook does not depend on the dev shell being active. The
+        # shared .git/config must name no store path: it is the same for every worktree.
         test-shellhook-install = pkgs.runCommand "test-shellhook-install" sandboxEnv ''
           ${repoSetup}
           mkdir repo && cd repo && git init -q
 
           ${good.shellHook}
 
-          git config --local --get-regexp '^hook\.hk-.*\.command$' >installed
+          git config --local --get-regexp '^hook\.hk-.*$' >installed
           cat installed
 
           for ev in pre-commit commit-msg pre-push; do
-            grep -q "hook.hk-$ev.command .*${good.runtimeHk}/bin/hk run $ev --from-hook" installed \
-              || { echo "FAIL: $ev not pinned to an absolute store path" >&2; exit 1; }
+            grep -q "^hook.hk-$ev.command .*hk_nix run $ev --from-hook$" installed \
+              || { echo "FAIL: $ev not installed through the dispatcher" >&2; exit 1; }
+            grep -qx "hook.hk-$ev.event $ev" installed \
+              || { echo "FAIL: $ev has no event entry" >&2; exit 1; }
           done
 
-          grep -q '|| hk run' installed \
-            && { echo "FAIL: a bare hk survived the rewrite" >&2; exit 1; }
+          grep -q '${builtins.storeDir}' installed \
+            && { echo "FAIL: a store path reached the shared config" >&2; exit 1; }
 
           [ "$(cat .git/hk-nix.installed)" = "${good.runtimeHk}" ] \
             || { echo "FAIL: marker not written" >&2; exit 1; }
@@ -372,8 +382,181 @@
             || { echo "FAIL: marker not written in the worktree" >&2; exit 1; }
 
           git config --local --get-regexp '^hook\.hk-.*\.command$' \
-            | grep -q "${good.runtimeHk}/bin/hk" \
+            | grep -q "hk_nix run pre-commit --from-hook" \
             || { echo "FAIL: hooks not installed from the worktree" >&2; exit 1; }
+
+          touch $out
+        '';
+
+        # Linked worktrees share one .git/config but each checks out its own branch, and
+        # with it its own hk config. A commit has to run the config of the worktree it is
+        # made in, whichever worktree installed last, and however the shared hook entries
+        # were changed behind the shell hook's back.
+        test-worktree-isolation = pkgs.runCommand "test-worktree-isolation" sandboxEnv ''
+          ${repoSetup}
+          mkdir repo && cd repo && git init -q
+          echo seed >seed.txt && git add -A && git commit -q -m "test: seed"
+          git worktree add -q ../wt 2>/dev/null
+          git worktree add -q ../plain 2>/dev/null
+
+          allows() {
+            echo x >"$1" && git add "$1"
+            git commit -q -m "test: add $1" 2>err \
+              || { cat err >&2; echo "FAIL: $PWD rejected $1" >&2; exit 1; }
+          }
+          rejects() {
+            echo x >"$1" && git add "$1"
+            if git commit -q -m "test: add $1" 2>err; then
+              echo "FAIL: $PWD accepted $1" >&2
+              exit 1
+            fi
+            git reset -q
+            rm "$1"
+          }
+
+          # repo runs `good` (rejects *.bad); wt runs `other` (rejects *.alsobad).
+          ( ${good.shellHook} )
+          ( cd ../wt && ${other.shellHook} )
+
+          # Re-entering a shell, as direnv does, must not hand repo over to wt's config.
+          ( ${good.shellHook} )
+
+          rejects a.bad
+          allows a.alsobad
+          ( cd ../wt && rejects b.alsobad && allows b.bad ) || exit 1
+
+          # An uninstall from any worktree removes the shared entries; the next shell
+          # entry has to put them back even though this worktree's marker still matches.
+          ( cd ../wt && ${other.runtimeHk}/bin/hk uninstall >/dev/null 2>&1 )
+          ( ${good.shellHook} )
+          rejects c.bad
+
+          # A worktree that never entered a dev shell must not borrow another worktree's
+          # config. It stops the commit and says how to skip the hooks instead.
+          (
+            cd ../plain
+            echo x >d.alsobad && git add d.alsobad
+            if git commit -q -m "test: add d.alsobad" 2>err; then
+              echo "FAIL: a worktree without hooks installed committed" >&2
+              exit 1
+            fi
+            grep -q 'HK=0' err || { cat err >&2; echo "FAIL: no hint about HK=0" >&2; exit 1; }
+            HK=0 git commit -q -m "test: add d.alsobad" \
+              || { echo "FAIL: HK=0 did not bypass the hook" >&2; exit 1; }
+          ) || exit 1
+
+          touch $out
+        '';
+
+        # Top-level `steps` makes hk create a `pre-commit` hook that `settings.hooks` does
+        # not mention, so the installed events have to come from hk, not from Nix.
+        test-top-level-steps = pkgs.runCommand "test-top-level-steps" sandboxEnv ''
+          ${repoSetup}
+          mkdir repo && cd repo && git init -q
+          ${topLevelSteps.shellHook}
+
+          git config --local --get-all hook.hk-pre-commit.event | grep -qx pre-commit \
+            || { echo "FAIL: the implicit pre-commit hook was not installed" >&2; exit 1; }
+
+          echo x >a.bad && git add a.bad
+          if git commit -q -m "test: add a.bad" 2>err; then
+            echo "FAIL: the implicit pre-commit hook did not run" >&2
+            exit 1
+          fi
+          grep -q 'reject_bad' err \
+            || { cat err >&2; echo "FAIL: the commit was not stopped by the step" >&2; exit 1; }
+
+          touch $out
+        '';
+
+        # `git worktree add` runs post-checkout in the new worktree before its dev shell
+        # can install anything. That must not fail the command, while a commit there
+        # still must not pass unchecked.
+        test-worktree-add-post-checkout = pkgs.runCommand "test-worktree-add-post-checkout" sandboxEnv ''
+          ${repoSetup}
+          mkdir repo && cd repo && git init -q
+          echo seed >seed.txt && git add -A && git commit -q -m "test: seed"
+          ${postCheckout.shellHook}
+
+          git config --local --get-all hook.hk-post-checkout.event | grep -qx post-checkout \
+            || { echo "FAIL: post-checkout not installed, test is void" >&2; exit 1; }
+          git worktree add -q ../new \
+            || { echo "FAIL: git worktree add failed" >&2; exit 1; }
+
+          cd ../new
+          echo x >a.txt && git add a.txt
+          if git commit -q -m "test: add a.txt" 2>err; then
+            echo "FAIL: a worktree without hooks installed committed" >&2
+            exit 1
+          fi
+
+          touch $out
+        '';
+
+        # Two dev shells entered at once race for .git/config's lock, which git does not
+        # wait for. A lock released while the shell hook runs is waited out; one that is
+        # never released must not leave a marker behind, or a commit runs this
+        # worktree's previous config.
+        test-shellhook-config-locked = pkgs.runCommand "test-shellhook-config-locked" sandboxEnv ''
+          ${repoSetup}
+          mkdir repo && cd repo && git init -q
+
+          touch .git/config.lock
+          ( sleep 2 && rm .git/config.lock ) &
+          ( ${good.shellHook} ) 2>first
+          wait
+          [ "$(cat .git/hk-nix.installed)" = "${good.runtimeHk}" ] \
+            || { cat first >&2; echo "FAIL: did not wait out a released lock" >&2; exit 1; }
+
+          # `good` is installed. Switching this worktree to a config with an event that
+          # still has to be registered, while the lock is held throughout, has to fail
+          # closed rather than keep running `good`.
+          touch .git/config.lock
+          ( ${postCheckout.shellHook} ) 2>second
+          grep -q 'ERROR' second || { cat second >&2; echo "FAIL: no error" >&2; exit 1; }
+          [ ! -e .git/hk-nix.installed ] || { echo "FAIL: stale marker kept" >&2; exit 1; }
+          rm .git/config.lock
+
+          echo x >a.txt && git add a.txt
+          if git commit -q -m "test: add a.txt" 2>err; then
+            echo "FAIL: a commit passed after a failed install" >&2
+            exit 1
+          fi
+
+          ( ${postCheckout.shellHook} ) 2>third
+          [ "$(cat .git/hk-nix.installed)" = "${postCheckout.runtimeHk}" ] \
+            || { cat third >&2; echo "FAIL: no retry on the next shell entry" >&2; exit 1; }
+
+          touch $out
+        '';
+
+        # Entries an older hk-nix wrote pin one worktree's runtimeHk. They are moved onto
+        # the dispatcher, events this config does not declare included, because another
+        # worktree's config may declare them.
+        test-shellhook-migration = pkgs.runCommand "test-shellhook-migration" sandboxEnv ''
+          ${repoSetup}
+          mkdir repo && cd repo && git init -q
+
+          pinned='test "''${HK:-1}" = "0" || ${other.runtimeHk}/bin/hk run'
+          git config --local hook.hk-pre-commit.command "$pinned pre-commit --from-hook"
+          git config --local hook.hk-pre-commit.event pre-commit
+          git config --local hook.hk-post-checkout.command "$pinned post-checkout --from-hook"
+          git config --local hook.hk-post-checkout.event post-checkout
+
+          ${good.shellHook}
+
+          git config --local --get-regexp '^hook\.hk-.*$' >installed
+          cat installed
+          grep -q '${builtins.storeDir}' installed \
+            && { echo "FAIL: a pinned store path survived" >&2; exit 1; }
+          grep -q '^hook.hk-post-checkout.command .*hk_nix run post-checkout --from-hook$' installed \
+            || { echo "FAIL: an undeclared event was dropped" >&2; exit 1; }
+
+          echo x >a.bad && git add a.bad
+          if git commit -q -m "test: add a.bad" 2>err; then
+            echo "FAIL: the migrated pre-commit hook did not run this worktree's config" >&2
+            exit 1
+          fi
 
           touch $out
         '';
