@@ -165,6 +165,7 @@ on the step's `PATH` for that reason.
 - [nix-hygiene](./examples/nix-hygiene.nix): deadnix on pre-push, with generated Nix excluded everywhere at once.
 - [rust-workspace](./examples/rust-workspace.nix): clippy, a locked `cargo metadata`, and the unit tests without the integration suite.
 - [cargo-readme](./examples/cargo-readme.nix): regenerate README.md from rustdoc and diff it, piped through treefmt's mdformat so the two hooks agree on one fixpoint.
+- [cargo-nix](./examples/cargo-nix.nix): regenerate the committed crate2nix output and diff it, so a stale Cargo.nix fails before the Nix build finds it.
 - [secret-scanning](./examples/secret-scanning.nix): betterleaks over the staged files on pre-commit, and the gitleaks builtin beside it.
 - [sops-rekey](./examples/sops-rekey.nix): catch a secret that is no longer encrypted to the recipients `.sops.yaml` would assign it.
 - [strip-comments](./examples/strip-comments.nix): remove every comment that is not a doc comment, with ast-grep rules built from Nix.
