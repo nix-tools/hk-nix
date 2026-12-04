@@ -44,7 +44,7 @@
           if diff <(tail -n +4 Cargo.nix) <(tail -n +4 "$tmp"); then
             echo "Cargo.nix is up to date."
           else
-            echo "Cargo.nix is out of date. Run \`cargo-nix\` and commit the result." >&2
+            echo "Cargo.nix is out of date. Run 'cargo-nix' and commit the result." >&2
             exit 1
           fi
         '';
