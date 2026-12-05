@@ -110,12 +110,35 @@
           # .git can be an ASCII text file for worktrees, so use -e instead of -d.
           _log "WARNING: hk-nix: .git does not exist, skipping installation."
         else
+          # Use the common git dir, not the worktree's .git file: linked worktrees
+          # share hooks, so they should share one launcher and one GC root too.
+          git_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+          launcher="$git_dir/hk-nix/runtime"
           # rev-parse resolves the marker path even for worktrees, where .git is a file.
           marker=$(git rev-parse --git-path hk-nix.installed 2>/dev/null)
-          if [ -n "$marker" ] && [ "$(cat "$marker" 2>/dev/null)" = "${runtimeHk}" ]; then
+
+          # Hooks run outside the dev shell, so they cannot use a bare `hk` from
+          # PATH. Pinning the raw store path works until Nix collects the dev shell
+          # that provided it; the hook then fails with a missing file. Point them
+          # at a stable launcher instead and register that launcher as a GC root,
+          # so its target survives collection. The next shell entry (direnv or
+          # `nix develop`) moves the root to the current hk.
+          _root_hk() {
+            mkdir -p "$git_dir/hk-nix"
+            if command -v nix-store >/dev/null; then
+              nix-store --add-root "$launcher" --indirect --realise "${runtimeHk}" >/dev/null 2>&1 \
+                && return 0
+            fi
+            _log "WARNING: hk-nix: could not make $launcher a GC root; hooks may break after Nix garbage collection."
+            ln -sfn "${runtimeHk}" "$launcher"
+          }
+
+          if [ -n "$marker" ] && [ "$(cat "$marker" 2>/dev/null)" = "${runtimeHk}" ] \
+            && [ -x "$launcher/bin/hk" ]; then
             _log "hk-nix: hk configuration up to date"
           else
             _log "hk-nix: updating $PWD hk configuration"
+            _root_hk
             hk uninstall >/dev/null 2>&1 || true
             # --force-local: a global `hk install` otherwise makes this a silent skip,
             # leaving the repo on hooks that call a bare `hk` with no config.
@@ -124,17 +147,19 @@
               # fires. Outside the dev shell that is a different hk with no HK_FILE (hk 2.6
               # appends its own unwrapped bin to PATH as a fallback), and `--from-hook`
               # exits 0 without output when it finds no config, so hooks would silently
-              # pass. Rewrite just the binary to an absolute store path and let hk keep
+              # pass. Rewrite just the binary to the GC-rooted launcher and let hk keep
               # deciding which hooks and events to install.
+              launcher_q=$(printf '%q' "$launcher")
               git config --local --get-regexp '^hook\.hk-[^.]*\.command$' |
                 while read -r _key _cmd; do
-                  git config --local "$_key" \
-                    "$(printf '%s' "$_cmd" | sed "s# hk run # ${runtimeHk}/bin/hk run #")"
+                  _cmd=''${_cmd/ hk run / $launcher_q/bin/hk run }
+                  git config --local "$_key" "$_cmd"
                 done
               # Record the marker only on a clean install, so a failure retries next time.
               if [ -n "$marker" ]; then printf '%s' "${runtimeHk}" >"$marker"; fi
             fi
           fi
+          unset -f _root_hk
         fi
         unset -f _log
       '';

@@ -216,11 +216,13 @@
           }
         ];
 
-        # The shell hook installs config-based hooks, and pins the binary so the hook
-        # does not depend on the dev shell being active.
+        # The shell hook installs config-based hooks and points them at a stable
+        # launcher in the git dir, not at a raw store path that Nix may collect.
         test-shellhook-install = pkgs.runCommand "test-shellhook-install" sandboxEnv ''
           ${repoSetup}
           mkdir repo && cd repo && git init -q
+
+          root=$(git rev-parse --path-format=absolute --git-common-dir)/hk-nix/runtime
 
           ${good.shellHook}
 
@@ -228,15 +230,55 @@
           cat installed
 
           for ev in pre-commit commit-msg pre-push; do
-            grep -q "hook.hk-$ev.command .*${good.runtimeHk}/bin/hk run $ev --from-hook" installed \
-              || { echo "FAIL: $ev not pinned to an absolute store path" >&2; exit 1; }
+            grep -qF -- "$root/bin/hk run $ev --from-hook" installed \
+              || { echo "FAIL: $ev not pinned to the GC-rooted launcher" >&2; exit 1; }
           done
 
           grep -q '|| hk run' installed \
             && { echo "FAIL: a bare hk survived the rewrite" >&2; exit 1; }
 
+          grep -qF -- "${good.runtimeHk}/bin/hk" installed \
+            && { echo "FAIL: a raw store path survived the rewrite" >&2; exit 1; }
+
+          [ -L "$root" ] || { echo "FAIL: launcher was not created" >&2; exit 1; }
+          [ "$(readlink "$root")" = "${good.runtimeHk}" ] \
+            || { echo "FAIL: launcher does not point at runtimeHk" >&2; exit 1; }
+
           [ "$(cat .git/hk-nix.installed)" = "${good.runtimeHk}" ] \
             || { echo "FAIL: marker not written" >&2; exit 1; }
+
+          touch $out
+        '';
+
+        # The launcher must be registered as a GC root, not merely symlinked. The
+        # build sandbox has no Nix daemon, so stand in for nix-store and assert the
+        # shell hook asks it to root the right path.
+        test-shellhook-gc-root = pkgs.runCommand "test-shellhook-gc-root" sandboxEnv ''
+          ${repoSetup}
+          mkdir repo && cd repo && git init -q
+
+          nix-store() {
+            root=
+            target=
+            while [ "$#" -gt 0 ]; do
+              case "$1" in
+                --add-root) root=$2; shift 2 ;;
+                --realise) target=$2; shift 2 ;;
+                *) shift ;;
+              esac
+            done
+            printf '%s %s\n' "$root" "$target" >> "$PWD/nix-store.log"
+            ln -sfn "$target" "$root"
+          }
+          root=$(git rev-parse --path-format=absolute --git-common-dir)/hk-nix/runtime
+
+          ${good.shellHook}
+
+          [ -f nix-store.log ] || { echo "FAIL: nix-store was not called" >&2; exit 1; }
+          grep -qF -- "$root ${good.runtimeHk}" nix-store.log \
+            || { echo "FAIL: nix-store did not root the launcher at runtimeHk" >&2; cat nix-store.log >&2; exit 1; }
+          [ "$(readlink "$root")" = "${good.runtimeHk}" ] \
+            || { echo "FAIL: launcher does not point at runtimeHk" >&2; exit 1; }
 
           touch $out
         '';
@@ -246,6 +288,7 @@
         test-shellhook-idempotence = pkgs.runCommand "test-shellhook-idempotence" sandboxEnv ''
           ${repoSetup}
           mkdir repo && cd repo && git init -q
+          root=$(git rev-parse --path-format=absolute --git-common-dir)/hk-nix/runtime
 
           ( ${good.shellHook} ) 2>first
           grep -q 'updating' first || { cat first >&2; echo "FAIL: no install" >&2; exit 1; }
@@ -260,6 +303,15 @@
           grep -q 'updating' third || { cat third >&2; echo "FAIL: no re-trigger" >&2; exit 1; }
           [ "$(cat .git/hk-nix.installed)" = "${other.runtimeHk}" ] \
             || { echo "FAIL: marker not updated" >&2; exit 1; }
+          [ "$(readlink "$root")" = "${other.runtimeHk}" ] \
+            || { echo "FAIL: launcher not updated" >&2; exit 1; }
+
+          # A launcher that vanished (copied .git, manual cleanup) must be rebuilt
+          # even when the marker still agrees with the current config.
+          rm -f "$root"
+          ( ${good.shellHook} ) 2>fourth
+          grep -q 'updating' fourth || { cat fourth >&2; echo "FAIL: missing launcher not repaired" >&2; exit 1; }
+          [ -x "$root/bin/hk" ] || { echo "FAIL: launcher not recreated" >&2; exit 1; }
 
           touch $out
         '';
@@ -371,9 +423,12 @@
           [ "$(cat "$marker")" = "${good.runtimeHk}" ] \
             || { echo "FAIL: marker not written in the worktree" >&2; exit 1; }
 
+          root=$(git rev-parse --path-format=absolute --git-common-dir)/hk-nix/runtime
           git config --local --get-regexp '^hook\.hk-.*\.command$' \
-            | grep -q "${good.runtimeHk}/bin/hk" \
+            | grep -qF -- "$root/bin/hk" \
             || { echo "FAIL: hooks not installed from the worktree" >&2; exit 1; }
+          [ "$(readlink "$root")" = "${good.runtimeHk}" ] \
+            || { echo "FAIL: launcher not rooted from the worktree" >&2; exit 1; }
 
           touch $out
         '';
