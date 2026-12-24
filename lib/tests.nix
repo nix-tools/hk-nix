@@ -260,6 +260,7 @@
           nix-store() {
             root=
             target=
+            printf '%s\n' "$*" >> "$PWD/nix-store.log"
             while [ "$#" -gt 0 ]; do
               case "$1" in
                 --add-root) root=$2; shift 2 ;;
@@ -267,7 +268,6 @@
                 *) shift ;;
               esac
             done
-            printf '%s %s\n' "$root" "$target" >> "$PWD/nix-store.log"
             ln -sfn "$target" "$root"
           }
           root=$(git rev-parse --path-format=absolute --git-common-dir)/hk-nix/runtime
@@ -275,10 +275,48 @@
           ${good.shellHook}
 
           [ -f nix-store.log ] || { echo "FAIL: nix-store was not called" >&2; exit 1; }
-          grep -qF -- "$root ${good.runtimeHk}" nix-store.log \
-            || { echo "FAIL: nix-store did not root the launcher at runtimeHk" >&2; cat nix-store.log >&2; exit 1; }
+          grep -qxF -- "--add-root $root --indirect --realise ${good.runtimeHk}" nix-store.log \
+            || { cat nix-store.log >&2; echo "FAIL: nix-store did not indirectly root the launcher at runtimeHk" >&2; exit 1; }
           [ "$(readlink "$root")" = "${good.runtimeHk}" ] \
             || { echo "FAIL: launcher does not point at runtimeHk" >&2; exit 1; }
+
+          touch $out
+        '';
+
+        # If nix-store was unavailable during install, the next shell entry must
+        # upgrade the plain symlink to a GC root instead of trusting the matching
+        # install marker forever.
+        test-shellhook-gc-root-retry = pkgs.runCommand "test-shellhook-gc-root-retry" sandboxEnv ''
+          ${repoSetup}
+          mkdir repo && cd repo && git init -q
+          root=$(git rev-parse --path-format=absolute --git-common-dir)/hk-nix/runtime
+
+          # No nix-store in the sandbox: install falls back to a plain symlink.
+          ( ${good.shellHook} ) 2>fallback
+          grep -q 'WARNING: hk-nix: could not make .* a GC root' fallback \
+            || { cat fallback >&2; echo "FAIL: no fallback warning" >&2; exit 1; }
+          [ -L "$root" ] && [ "$(readlink "$root")" = "${good.runtimeHk}" ] \
+            || { echo "FAIL: fallback launcher not created" >&2; exit 1; }
+
+          nix-store() {
+            printf '%s\n' "$*" >> "$PWD/nix-store.log"
+            ln -sfn "${good.runtimeHk}" "$root"
+          }
+          ( ${good.shellHook} ) 2>retry
+          grep -q 'up to date' retry \
+            || { cat retry >&2; echo "FAIL: retry did not stay up to date" >&2; exit 1; }
+          grep -q 'updating' retry \
+            && { cat retry >&2; echo "FAIL: retry reinstalled hooks" >&2; exit 1; }
+          grep -qxF -- "--add-root $root --indirect --realise ${good.runtimeHk}" nix-store.log \
+            || { cat nix-store.log >&2; echo "FAIL: retry did not register the GC root" >&2; exit 1; }
+
+          # Once rooted, later shell entries must not call nix-store again.
+          rm -f nix-store.log
+          ( ${good.shellHook} ) 2>rooted
+          grep -q 'up to date' rooted \
+            || { cat rooted >&2; echo "FAIL: rooted repo not up to date" >&2; exit 1; }
+          [ ! -e nix-store.log ] \
+            || { cat nix-store.log >&2; echo "FAIL: re-rooted an already rooted launcher" >&2; exit 1; }
 
           touch $out
         '';
@@ -309,9 +347,19 @@
           # A launcher that vanished (copied .git, manual cleanup) must be rebuilt
           # even when the marker still agrees with the current config.
           rm -f "$root"
-          ( ${good.shellHook} ) 2>fourth
+          ( ${other.shellHook} ) 2>fourth
           grep -q 'updating' fourth || { cat fourth >&2; echo "FAIL: missing launcher not repaired" >&2; exit 1; }
           [ -x "$root/bin/hk" ] || { echo "FAIL: launcher not recreated" >&2; exit 1; }
+          [ "$(readlink "$root")" = "${other.runtimeHk}" ] \
+            || { echo "FAIL: repaired launcher has the wrong target" >&2; exit 1; }
+
+          # A dangling launcher (its target collected) is repaired the same way.
+          rm -f "$root"
+          ln -s /nix/store/00000000000000000000000000000000-missing "$root"
+          ( ${other.shellHook} ) 2>fifth
+          grep -q 'updating' fifth || { cat fifth >&2; echo "FAIL: dangling launcher not repaired" >&2; exit 1; }
+          [ "$(readlink "$root")" = "${other.runtimeHk}" ] \
+            || { echo "FAIL: dangling launcher not repointed" >&2; exit 1; }
 
           touch $out
         '';
