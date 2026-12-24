@@ -25,12 +25,13 @@ The generated config is either dumped into a symlinked hk.pkl file, or is baked 
 as `HK_FILE`, so it lives entirely in the Nix store: no hk.pkl in your working tree, and nothing to
 `.gitignore`.
 
-`hk install` wires up the git hooks, and hk-nix then rewrites each installed hook to name a stable
-launcher in the repository's git directory. The shell hook registers that launcher as a Nix GC root,
-so the pinned hk survives garbage collection even when the hook fires from an editor, a GUI client,
-or a plain terminal with no dev shell active. Re-entering the dev shell (including a direnv reload)
-moves the root to the current hk; until then, the previous hooks keep working instead of failing on
-a collected store path.
+hk-nix installs the git hooks through a small dispatcher, which runs the launcher in the git
+directory of the worktree the hook fires in. Linked worktrees therefore run their own branch's
+hk config. The shell hook registers that per-worktree launcher as a Nix GC root, so the pinned hk
+survives garbage collection even when the hook fires from an editor, a GUI client, or a plain
+terminal with no dev shell active. Re-entering the dev shell (including a direnv reload) moves that
+worktree's root to the current hk; until then, its previous hooks keep working instead of failing
+on a collected store path.
 
 hk-nix defaults to using hk's support for [**git 2.54+ config-based hooks**][git-config-hooks].
 
