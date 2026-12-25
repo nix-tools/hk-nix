@@ -120,7 +120,10 @@
       # marker, and GC-rooted launcher. The shared hook command names neither a store
       # path nor a worktree: it resolves the firing worktree's launcher at run time,
       # using only git (git puts its exec-path on a hook's PATH) and shell builtins,
-      # because a hook fired by an IDE or GUI client sees a minimal PATH.
+      # because a hook fired by an IDE or GUI client sees a minimal PATH. It also
+      # restores the unwrapped hk bin on PATH, which `hk install` used to append to its
+      # generated hook command so steps that invoke `hk` by name find it outside a dev
+      # shell.
       #
       # Without a marker or launcher it stops the hook rather than pass unchecked,
       # except for `post-*` events: they guard nothing, and `git worktree add` runs
@@ -130,8 +133,10 @@
         ''test "''${HK:-1}" = "0" && return 0;''
         ''m=$(git rev-parse --path-format=absolute --git-path hk-nix.installed 2>/dev/null) && [ -n "$m" ] &&''
         "h=\${m%/*}/hk-nix/runtime &&"
-        ''[ -s "$m" ] && [ -x "$h/bin/hk" ] ||''
+        "b=\${m%/*}/hk-nix/hk-bin &&"
+        ''[ -s "$m" ] && [ -x "$h/bin/hk" ] && [ -s "$b" ] && read -r p < "$b" ||''
         ''{ case $2 in post-*) return 0;; esac; echo "hk-nix: no hooks are installed in this worktree. Enter its dev shell to install them, or set HK=0 to skip them." >&2; return 1; };''
+        ''PATH="$PATH:$p"; export PATH;''
         ''exec "$h/bin/hk" "$@";''
         "};"
         "hk_nix"
@@ -154,26 +159,51 @@
         function _log() { echo 1>&2 "$*"; }
         _hk_nix_dispatcher=${lib.escapeShellArg dispatcher}
 
-        # Every hk hook entry as "<key> <command>", one per line. Read with a here-doc
+        # Every hk hook entry as "<key> <value>", one per line. Read with a here-doc
         # rather than a pipe, so this also works under `set -eo pipefail`, where git
         # exits 1 when there is no entry.
-        _hk_nix_entries() {
-          git config --local --get-regexp '^hook\.hk-[^.]*\.command$' || true
+        _hk_nix_config() {
+          git config --local --get-regexp '^hook\.hk-.*$' || true
+        }
+
+        # Events declared by every worktree of this repository. Each worktree writes
+        # its own list under its git dir; a full `hk uninstall` wipes the shared config
+        # entries, so re-entering any worktree must restore the union, not just its own.
+        _hk_nix_union_events() {
+          for _events in "$common_dir/hk-nix/events" "$common_dir"/worktrees/*/hk-nix/events; do
+            [ -f "$_events" ] || continue
+            cat "$_events"
+          done | sort -u
         }
 
         _hk_nix_installed() {
-          while read -r _event; do
-            [ "$(git config --local --get "hook.hk-$_event.command")" = "$_hk_nix_dispatcher run $_event --from-hook" ] \
-              && [ "$(git config --local --get-all "hook.hk-$_event.event")" = "$_event" ] \
-              || return 1
-          done <${hookEventsFile}
-          while read -r _key _cmd; do
-            case $_cmd in
-              *"$_hk_nix_dispatcher"*) ;;
-              *) [ -z "$_key" ] || return 1 ;;
+          [ -f "$events_file" ] && cmp -s ${hookEventsFile} "$events_file" || return 1
+          [ "$(cat "$hk_bin_file" 2>/dev/null)" = "${package}/bin" ] || return 1
+          _seen_cmd=" "
+          _seen_event=" "
+          while read -r _key _val; do
+            case $_key in
+              hook.hk-*.command)
+                _event=''${_key#hook.hk-}
+                _event=''${_event%.command}
+                [ "$_val" = "$_hk_nix_dispatcher run $_event --from-hook" ] || return 1
+                _seen_cmd="$_seen_cmd$_event "
+                ;;
+              hook.hk-*.event)
+                _event=''${_key#hook.hk-}
+                _event=''${_event%.event}
+                [ "$_val" = "$_event" ] || return 1
+                _seen_event="$_seen_event$_event "
+                ;;
             esac
           done <<EOF
-        $(_hk_nix_entries)
+        $(_hk_nix_config)
+        EOF
+          while read -r _event; do
+            case " $_seen_cmd " in *" $_event "*) ;; *) return 1 ;; esac
+            case " $_seen_event " in *" $_event "*) ;; *) return 1 ;; esac
+          done <<EOF
+        $(_hk_nix_union_events)
         EOF
         }
 
@@ -181,16 +211,19 @@
           # Entries an older hk-nix wrote name one worktree's runtimeHk; point them at
           # the dispatcher too, keeping their events.
           while read -r _key _cmd; do
+            case $_key in
+              hook.hk-*.command) ;;
+              *) continue ;;
+            esac
             case $_cmd in
               *"$_hk_nix_dispatcher"*) ;;
               *)
-                [ -n "$_key" ] || continue
                 _event=''${_key#hook.hk-}
                 git config --local "$_key" "$_hk_nix_dispatcher run ''${_event%.command} --from-hook" || true
                 ;;
             esac
           done <<EOF
-        $(_hk_nix_entries)
+        $(_hk_nix_config)
         EOF
           # The event goes in only after its command: git refuses to run any hook, even
           # with HK=0, while a configured hook has an event but no command.
@@ -198,7 +231,9 @@
             git config --local "hook.hk-$_event.command" "$_hk_nix_dispatcher run $_event --from-hook" \
               && git config --local --replace-all "hook.hk-$_event.event" "$_event" \
               || true
-          done <${hookEventsFile}
+          done <<EOF
+        $(_hk_nix_union_events)
+        EOF
         }
 
         if ! command -v git >/dev/null; then
@@ -210,12 +245,16 @@
           # --git-path resolves inside the current worktree's git dir even when .git is
           # a file, so the marker, launcher and GC root below are per worktree.
           marker=$(git rev-parse --path-format=absolute --git-path hk-nix.installed 2>/dev/null)
-          if [ -z "$marker" ]; then
+          common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+          if [ -z "$marker" ] || [ -z "$common_dir" ]; then
             _log "WARNING: hk-nix: git could not resolve the git directory, skipping installation."
           else
             marker_dir=''${marker%/*}
             launcher="$marker_dir/hk-nix/runtime"
             root_marker="$marker_dir/hk-nix/rooted"
+            events_file="$marker_dir/hk-nix/events"
+            events_tmp="$events_file.$$"
+            hk_bin_file="$marker_dir/hk-nix/hk-bin"
 
             # Hooks run outside the dev shell, so they cannot use a bare `hk` from
             # PATH. Pinning the raw store path works until Nix collects the dev shell
@@ -257,6 +296,13 @@
               # agree with this config, so a failed update stops commits instead of
               # running the previous config.
               rm -f "$marker"
+              mkdir -p "$marker_dir/hk-nix" || true
+              # Record this worktree's event list and unwrapped hk bin for the union and
+              # the dispatcher's PATH. Replace atomically so another worktree reading
+              # the union never sees a partial write.
+              cp ${hookEventsFile} "$events_tmp" && mv "$events_tmp" "$events_file" \
+                || rm -f "$events_tmp"
+              printf '%s\n' "${package}/bin" >"$hk_bin_file" || true
               # git config fails at once, without waiting, while another process holds
               # .git/config's lock, as when two worktrees' dev shells install at the
               # same moment. Every worktree writes the same dispatcher commands, so
@@ -277,8 +323,9 @@
             unset -f _root_hk _try_root_hk
           fi
         fi
-        unset -f _log _hk_nix_entries _hk_nix_installed _hk_nix_write
-        unset _hk_nix_dispatcher _key _cmd _event _attempt
+        unset -f _log _hk_nix_config _hk_nix_union_events _hk_nix_installed _hk_nix_write
+        unset _hk_nix_dispatcher _key _cmd _val _event _attempt _events _seen_cmd _seen_event
+        unset common_dir marker marker_dir launcher root_marker events_file events_tmp hk_bin_file
       '';
     in
     check

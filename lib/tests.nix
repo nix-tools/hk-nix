@@ -77,6 +77,14 @@
       commitMsgOnly = mkResult { hooks."commit-msg".steps.reject_bad = failStep; };
       # Steps only at the top level, from which hk derives a `pre-commit` hook.
       topLevelSteps = mkResult { steps.reject_bad = failStep; };
+      # A non-builtin step invoking `hk` by name: hook PATH must still contain the
+      # unwrapped hk bin that hk install used to append to its generated command.
+      hkOnPath = mkResult {
+        hooks."pre-commit".steps.hk_on_path = {
+          glob = "*.txt";
+          check = ''test "$(command -v hk)" = "${testHk}/bin/hk"'';
+        };
+      };
       postCheckout = mkResult (
         lib.recursiveUpdate (mkSettings "*.bad") {
           hooks."post-checkout".steps.noop.check = "${pkgs.coreutils}/bin/true";
@@ -438,6 +446,28 @@
           touch $out
         '';
 
+        # Outside the dev shell a step invoking `hk` by name must still find the
+        # unwrapped hk bin on PATH, as hk install's generated hook command provided.
+        test-hook-hk-on-path = pkgs.runCommand "test-hook-hk-on-path" sandboxEnv ''
+          ${repoSetup}
+          mkdir repo && cd repo && git init -q
+          ${hkOnPath.shellHook}
+
+          (
+            GIT=${pkgs.git}/bin/git
+            # hk needs a shell from PATH; provide one, but deliberately omit hk so
+            # only the hook's PATH addition can satisfy the step's bare `hk`.
+            export PATH=${pkgs.bash}/bin:/nonexistent-on-purpose
+
+            echo ok >ok.txt
+            $GIT add ok.txt
+            $GIT commit -q -m "test: bare hk on PATH" 2>err \
+              || { ${pkgs.coreutils}/bin/cat err >&2; echo "FAIL: hook PATH lacks hk's unwrapped bin" >&2; exit 1; }
+          ) || exit 1
+
+          touch $out
+        '';
+
         # HK=0 is hk's own escape hatch; it has to survive the rewrite.
         test-hook-escape-hatch = pkgs.runCommand "test-hook-escape-hatch" sandboxEnv ''
           ${repoSetup}
@@ -610,6 +640,30 @@
             || { echo "FAIL: pre-commit hook was dropped on re-entry" >&2; exit 1; }
           git config --local --get-all hook.hk-commit-msg.command >/dev/null \
             || { echo "FAIL: commit-msg hook was dropped on re-entry" >&2; exit 1; }
+
+          # A full uninstall wipes every worktree's shared entries. Re-entering one
+          # worktree must restore the union, not only its own events, or a commit in
+          # the other worktree can skip its event hook silently.
+          ( cd ../a && ${preCommitOnly.runtimeHk}/bin/hk uninstall >/dev/null 2>&1 )
+          git config --local --get-all hook.hk-pre-commit.command >/dev/null 2>&1 \
+            && { echo "FAIL: test setup: uninstall left hooks behind" >&2; exit 1; }
+
+          ( cd ../a && ${preCommitOnly.shellHook} ) 2>reinstall
+          grep -q 'updating' reinstall \
+            || { cat reinstall >&2; echo "FAIL: uninstall did not trigger reinstall" >&2; exit 1; }
+          git config --local --get-all hook.hk-pre-commit.command >/dev/null \
+            || { echo "FAIL: pre-commit hook not restored" >&2; exit 1; }
+          git config --local --get-all hook.hk-commit-msg.command >/dev/null \
+            || { echo "FAIL: other worktree's commit-msg hook not restored" >&2; exit 1; }
+
+          (
+            cd ../b
+            echo x >bad.bad && git add bad.bad
+            if git commit -q -m "test: add bad.bad" 2>err; then
+              echo "FAIL: commit in the other worktree skipped its commit-msg hook" >&2
+              exit 1
+            fi
+          ) || exit 1
 
           touch $out
         '';
