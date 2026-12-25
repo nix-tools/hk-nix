@@ -51,7 +51,6 @@
       };
     in
     {
-      hk-nix.settings.hooks."pre-push".steps.cargo-nix.check =
-        "${lib.getExe cargo-nix} --check";
+      hk-nix.settings.hooks."pre-push".steps.cargo-nix.check = "${lib.getExe cargo-nix} --check";
     };
 }
