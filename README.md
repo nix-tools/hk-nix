@@ -172,7 +172,7 @@ on the step's `PATH` for that reason.
 - [cargo-nix](./examples/cargo-nix.nix): regenerate the committed crate2nix output and diff it, so a stale Cargo.nix fails before the Nix build finds it.
 - [secret-scanning](./examples/secret-scanning.nix): betterleaks over the staged files on pre-commit, and the gitleaks builtin beside it.
 - [sops-rekey](./examples/sops-rekey.nix): catch a secret that is no longer encrypted to the recipients `.sops.yaml` would assign it.
-- [strip-comments](./examples/strip-comments.nix): remove every comment that is not a doc comment, with ast-grep rules built from Nix.
+- [strip-comments](./examples/strip-comments.nix): remove every comment that is not a doc comment or a hashpinner pin annotation, with ast-grep rules built from Nix.
 - [go-workspace](./examples/go-workspace.nix): vet, staticcheck, `go mod tidy -diff`, and the short tests.
 - [eval-gates](./examples/eval-gates.nix): force evaluation of a flake whose outputs are too expensive to build on every push.
 - [hugo-site](./examples/hugo-site.nix): render the site into a temporary directory, with no glob, because a template break is not a file set.

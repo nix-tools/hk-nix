@@ -1,8 +1,10 @@
-# Remove every source comment that is not a doc comment, on pre-commit.
+# Remove every source comment that is not a doc comment, on pre-commit. One exception is
+# hashpinner's YAML pin annotation: `# v7.0.1, 2026-07-17` after a SHA-pinned `uses:` line, which
+# is what makes the digest reviewable and would otherwise be rewritten on the next bump.
 #
 # A parser rather than a regex, because a `//` inside a string literal is not a comment and no
 # pattern over lines can tell the difference. ast-grep matches on the tree-sitter node kind, so the
-# rules in _comment-rules.nix stay four lines each.
+# rules in _comment-rules.nix stay small.
 #
 # `check` reports and writes nothing. `fix` has to scan first and only then rewrite, because
 # `--update-all --error` exits 0: --error reports what still matches, and after the rewrite nothing
